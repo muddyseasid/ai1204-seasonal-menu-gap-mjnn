@@ -11,10 +11,10 @@
   - `recipe_signal_prep` (M1)：变长食材掩码打包、单条与混长拼批推理不变性（≤ `1e-12`）、空候选与脏字段降级。
   - `cook_intent_model` (M2)：收藏/跟做/跳过三分类精排、平移防溢出 Softmax/LogSumExp、温度缩放校准与低置信拒识。
   - `season_fresh_decay` (M3)：品类半衰期指数衰减、节气应季加权与过季底线降权曲线。
-  - `cuisine_gap_reranker` (M4)：多召回通道量纲校准融合、菜系最小间隔滑动窗打散与配额调度。
+  - `cuisine_gap_reranker` (M4)：多召回通道量纲校准融合、可行性感知的菜系最小间隔滑动窗打散与配额调度（存在零违约排列时绝不强制放宽间距）。
   - `pantry_fatigue_cap` (M5)：主食材曝光窗频控与优先级冲突裁决（过敏原/过期硬阻断严格高于节气推荐豁免）。
   - `menu_quota_planner` (M6)：SQLite WAL 节气策略版本乐观锁（CAS）与最大余额法整数配额守恒分摊。
-  - `kitchen_rank_audit` (M7)：跨模块版本一致性、菜系间隔、配额守恒与硬阻断核验，写入 SQLite WAL 台账并原子导出 JSON 报告。
+  - `kitchen_rank_audit` (M7)：跨模块版本一致性、菜系间隔、配额守恒与硬阻断核验，并将间距放宽对账为「可避免 / 真不可避免」两类后写入 SQLite WAL 台账并原子导出 JSON 报告。
 
 ## 快速开始
 

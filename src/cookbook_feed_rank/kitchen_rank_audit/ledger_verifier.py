@@ -7,6 +7,10 @@ import math
 from datetime import datetime, timezone
 
 from cookbook_feed_rank.cuisine_gap_reranker.contracts import RankedMenuResult
+from cookbook_feed_rank.cuisine_gap_reranker.gap_scheduler import (
+    cuisine_slot_cap,
+    zero_violation_completion_feasible,
+)
 
 from .contracts import InvariantCheckOutcome, MenuAuditRecord, PipelineAuditInputs
 
@@ -41,6 +45,45 @@ def count_strict_gap_breaches(menu: RankedMenuResult) -> int:
             breaches += 1
         seen_cuisines.append(item.cuisine)
     return breaches
+
+
+def reconcile_gap_relaxations(
+    menu: RankedMenuResult,
+) -> tuple[int, int, bool, int]:
+    """Split documented relaxations into avoidable vs truly-unavoidable counts.
+
+    The reconciliation re-derives, independently of the scheduler's own reason strings,
+    whether a zero-violation menu of the requested size was achievable from the eligible
+    candidate pool (deliberately using the M4 feasibility oracle). The verdict is binary and
+    follows directly from the invariant: if such a menu existed, *every* documented relaxation
+    traded away an achievable zero-violation order and is therefore avoidable; if it did not,
+    the relaxations are genuinely unavoidable (pool scarcity made any zero-violation order
+    impossible).
+
+    The per-cuisine occurrence ceiling is recomputed from the live ``cuisine_min_gap``, so a
+    gap-rule change invalidates any previously derived cap rather than leaving a stale one.
+    """
+    min_gap = max(0, menu.cuisine_min_gap)
+    pool_counts = {c: int(k) for c, k in menu.eligible_cuisine_counts.items() if int(k) > 0}
+    pool_total = sum(pool_counts.values())
+    target_size = min(pool_total, menu.target_menu_size) if pool_total else menu.target_menu_size
+    slot_cap = cuisine_slot_cap(max(0, target_size), min_gap)
+
+    zero_violation_feasible = zero_violation_completion_feasible(
+        cuisine_counts=pool_counts,
+        prefix_cuisines=(),
+        remaining_slots=target_size,
+        cuisine_min_gap=min_gap,
+    )
+
+    documented = len(menu.relaxations)
+    if zero_violation_feasible:
+        avoidable = documented
+        unavoidable = 0
+    else:
+        avoidable = 0
+        unavoidable = documented
+    return avoidable, unavoidable, zero_violation_feasible, slot_cap
 
 
 def verify_pipeline_invariants(inputs: PipelineAuditInputs) -> MenuAuditRecord:
@@ -110,6 +153,30 @@ def verify_pipeline_invariants(inputs: PipelineAuditInputs) -> MenuAuditRecord:
                 else f"found {unexplained_gap_violations} unexplained cuisine min-gap violations"
             ),
             observed_value=unexplained_gap_violations,
+            expected_value=0,
+        )
+    )
+
+    # 3b. Gap relaxation reconciliation: a zero-violation menu must not be abandoned when feasible.
+    avoidable_relaxations, unavoidable_relaxations, zero_violation_feasible, slot_cap = (
+        reconcile_gap_relaxations(menu)
+    )
+    reconciliation_ok = avoidable_relaxations == 0
+    checks.append(
+        InvariantCheckOutcome(
+            code="gap_relaxation_reconciliation",
+            passed=reconciliation_ok,
+            detail=(
+                f"all {unavoidable_relaxations} relaxations are unavoidable; "
+                f"zero-violation menu feasible={zero_violation_feasible}, "
+                f"cuisine_slot_cap={slot_cap} derived from live min_gap={menu.cuisine_min_gap}"
+                if reconciliation_ok
+                else (
+                    f"found {avoidable_relaxations} avoidable gap relaxations although a "
+                    f"zero-violation menu of size {menu.target_menu_size} was feasible"
+                )
+            ),
+            observed_value=avoidable_relaxations,
             expected_value=0,
         )
     )
@@ -205,6 +272,10 @@ def verify_pipeline_invariants(inputs: PipelineAuditInputs) -> MenuAuditRecord:
         served_count=len(menu.items),
         gap_violations=unexplained_gap_violations,
         documented_relaxations=len(menu.relaxations),
+        avoidable_relaxations=avoidable_relaxations,
+        unavoidable_relaxations=unavoidable_relaxations,
+        zero_violation_feasible=zero_violation_feasible,
+        cuisine_slot_cap=slot_cap,
         quota_drift=quota_drift,
         hard_block_leaks=len(leaked_blocked),
         duplicate_recipe_leaks=dup_leaks,

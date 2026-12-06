@@ -6,6 +6,7 @@ from .contracts import (
     RankedMenuItem,
     RankedMenuResult,
 )
+from .gap_scheduler import cuisine_slot_cap, zero_violation_completion_feasible
 from .service import CuisineGapRerankerService
 
 __all__ = [
@@ -14,4 +15,6 @@ __all__ = [
     "GapRelaxationEvent",
     "RankedMenuItem",
     "RankedMenuResult",
+    "cuisine_slot_cap",
+    "zero_violation_completion_feasible",
 ]

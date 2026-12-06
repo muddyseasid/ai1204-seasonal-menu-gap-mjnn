@@ -107,6 +107,13 @@ class RankedMenuResult:
     planned_quotas: dict[str, int] = field(default_factory=dict)
     served_cuisine_counts: dict[str, int] = field(default_factory=dict)
     relaxations: tuple[GapRelaxationEvent, ...] = field(default_factory=tuple)
+    # Eligibility pool used by the scheduler, kept for independent M7 reconciliation.
+    eligible_cuisine_counts: dict[str, int] = field(default_factory=dict)
+    # Whether a zero-violation menu of the requested size provably existed in the pool.
+    zero_violation_feasible: bool = True
+    # Per-cuisine occurrence ceiling derived from (target size, active cuisine_min_gap).
+    # Recomputed from the live edition on every schedule so a gap-rule change invalidates it.
+    cuisine_slot_cap: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,4 +131,7 @@ class RankedMenuResult:
             "planned_quotas": dict(self.planned_quotas),
             "served_cuisine_counts": dict(self.served_cuisine_counts),
             "relaxations": [r.to_dict() for r in self.relaxations],
+            "eligible_cuisine_counts": dict(self.eligible_cuisine_counts),
+            "zero_violation_feasible": self.zero_violation_feasible,
+            "cuisine_slot_cap": self.cuisine_slot_cap,
         }

@@ -125,6 +125,10 @@ class MenuWalStore:
                     passed INTEGER NOT NULL,
                     served_count INTEGER NOT NULL,
                     gap_violations INTEGER NOT NULL,
+                    avoidable_relaxations INTEGER NOT NULL,
+                    unavoidable_relaxations INTEGER NOT NULL,
+                    zero_violation_feasible INTEGER NOT NULL,
+                    cuisine_slot_cap INTEGER NOT NULL,
                     quota_drift INTEGER NOT NULL,
                     report_path TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
@@ -304,9 +308,10 @@ class MenuWalStore:
                 """
                 INSERT OR REPLACE INTO kitchen_audit_ledger (
                     audit_id, request_id, household_id, edition_id, policy_version,
-                    passed, served_count, gap_violations, quota_drift,
-                    report_path, payload_json, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    passed, served_count, gap_violations,
+                    avoidable_relaxations, unavoidable_relaxations, zero_violation_feasible,
+                    cuisine_slot_cap, quota_drift, report_path, payload_json, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(entry["audit_id"]),
@@ -317,6 +322,10 @@ class MenuWalStore:
                     1 if entry["passed"] else 0,
                     int(entry["served_count"]),
                     int(entry["gap_violations"]),
+                    int(entry.get("avoidable_relaxations", 0)),
+                    int(entry.get("unavoidable_relaxations", 0)),
+                    1 if entry.get("zero_violation_feasible", True) else 0,
+                    int(entry.get("cuisine_slot_cap", 0)),
                     int(entry["quota_drift"]),
                     str(entry.get("report_path", "")),
                     json.dumps(entry, ensure_ascii=False, sort_keys=True),
@@ -330,7 +339,9 @@ class MenuWalStore:
             rows = conn.execute(
                 """
                 SELECT audit_id, request_id, household_id, edition_id, policy_version,
-                       passed, served_count, gap_violations, quota_drift, report_path, recorded_at
+                       passed, served_count, gap_violations,
+                       avoidable_relaxations, unavoidable_relaxations, zero_violation_feasible,
+                       cuisine_slot_cap, quota_drift, report_path, recorded_at
                 FROM kitchen_audit_ledger
                 ORDER BY recorded_at DESC, audit_id DESC
                 LIMIT ?
@@ -341,6 +352,7 @@ class MenuWalStore:
             for row in rows:
                 item = dict(row)
                 item["passed"] = bool(item["passed"])
+                item["zero_violation_feasible"] = bool(item["zero_violation_feasible"])
                 result.append(item)
             return result
         finally:

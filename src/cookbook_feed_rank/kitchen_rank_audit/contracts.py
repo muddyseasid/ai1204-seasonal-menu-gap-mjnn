@@ -59,6 +59,10 @@ class MenuAuditRecord:
     served_count: int
     gap_violations: int
     documented_relaxations: int
+    avoidable_relaxations: int
+    unavoidable_relaxations: int
+    zero_violation_feasible: bool
+    cuisine_slot_cap: int
     quota_drift: int
     hard_block_leaks: int
     duplicate_recipe_leaks: int
@@ -79,6 +83,10 @@ class MenuAuditRecord:
             "served_count": self.served_count,
             "gap_violations": self.gap_violations,
             "documented_relaxations": self.documented_relaxations,
+            "avoidable_relaxations": self.avoidable_relaxations,
+            "unavoidable_relaxations": self.unavoidable_relaxations,
+            "zero_violation_feasible": self.zero_violation_feasible,
+            "cuisine_slot_cap": self.cuisine_slot_cap,
             "quota_drift": self.quota_drift,
             "hard_block_leaks": self.hard_block_leaks,
             "duplicate_recipe_leaks": self.duplicate_recipe_leaks,

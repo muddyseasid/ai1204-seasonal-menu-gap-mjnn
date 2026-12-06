@@ -146,6 +146,119 @@ class TestCuisineGapReranker(unittest.TestCase):
         self.assertEqual(len(res.relaxations), 2)
         self.assertTrue(res.items[1].gap_relaxed)
         self.assertEqual(res.relaxations[0].reason, "candidate_pool_cuisine_scarcity")
+        # Single-cuisine pool truly cannot complete gap=2, so no zero-violation menu is feasible.
+        self.assertFalse(res.zero_violation_feasible)
+
+    def test_feasibility_aware_scheduler_avoids_wasteful_tail_relaxation(self) -> None:
+        """A zero-violation order exists, so front-row greed cannot spend a scarce tail buffer.
+
+        Pool = A x1, B x1, C x2 with min_gap=2 (index distance >= 3). A naive "highest fused
+        score first" scheduler places B then A then C, stranding C and repeating it at slot 4.
+        The only feasible full order is C, A, B, C (C at slots 1 and 4, distance 3). A correct
+        scheduler must therefore emit zero relaxations, even though slot 1 is forced to C.
+        """
+        ed = _build_edition(min_gap=2, menu_size=4)
+        cands = [
+            _cand("B-1", "粤菜", "editorial_solar", 99.0),
+            _cand("A-1", "川菜", "editorial_solar", 98.0),
+            _cand("C-1", "淮扬菜", "editorial_solar", 97.0),
+            _cand("C-2", "淮扬菜", "editorial_solar", 96.0),
+        ]
+        res = self._run_pipeline(cands, ed)
+        self.assertEqual(len(res.items), 4)
+        self.assertTrue(res.zero_violation_feasible)
+        self.assertEqual(len(res.relaxations), 0)
+        cuisines = [item.cuisine for item in res.items]
+        for idx in range(len(cuisines)):
+            self.assertNotIn(cuisines[idx], cuisines[max(0, idx - ed.cuisine_min_gap):idx])
+        # Feasibility forces the scarce cuisine to open the menu; the rest keeps score order.
+        self.assertEqual(res.items[0].cuisine, "淮扬菜")
+        self.assertEqual(cuisines, ["淮扬菜", "粤菜", "川菜", "淮扬菜"])
+
+    def test_high_intent_order_kept_when_tail_buffer_allows_it(self) -> None:
+        """When every greedy choice is still feasible, descending fused score is honored intact."""
+        ed = _build_edition(min_gap=1, menu_size=4)
+        cands = [
+            _cand("sc-1", "川菜", "editorial_solar", 99.0),
+            _cand("gd-1", "粤菜", "editorial_solar", 98.0),
+            _cand("sc-2", "川菜", "editorial_solar", 97.0),
+            _cand("gd-2", "粤菜", "editorial_solar", 96.0),
+        ]
+        res = self._run_pipeline(cands, ed)
+        self.assertEqual(len(res.relaxations), 0)
+        self.assertEqual([i.recipe_id for i in res.items], ["sc-1", "gd-1", "sc-2", "gd-2"])
+
+    def test_cuisine_slot_cap_recomputed_from_live_gap_rule(self) -> None:
+        """A cuisine_min_gap change must yield a fresh occurrence cap, never a stale one."""
+        cands = [
+            _cand("c1", "川菜", "editorial_solar", 99.0),
+            _cand("c2", "川菜", "editorial_solar", 98.0),
+            _cand("d1", "粤菜", "editorial_solar", 97.0),
+            _cand("d2", "粤菜", "editorial_solar", 96.0),
+        ]
+        # 4-slot menu: ceil(4/2)=2 slots per cuisine at gap=1, ceil(4/3)=2 at gap=2, 1 at gap=3.
+        ed_gap1 = _build_edition(min_gap=1, menu_size=4)
+        ed_gap2 = _build_edition(min_gap=2, menu_size=4)
+        res_gap1 = self._run_pipeline(cands, ed_gap1)
+        res_gap2 = self._run_pipeline(cands, ed_gap2)
+        self.assertEqual(res_gap1.cuisine_slot_cap, 2)
+        self.assertEqual(res_gap1.cuisine_min_gap, 1)
+        self.assertTrue(res_gap1.zero_violation_feasible)
+        self.assertEqual(len(res_gap1.relaxations), 0)
+
+        self.assertEqual(res_gap2.cuisine_slot_cap, 2)
+        self.assertEqual(res_gap2.cuisine_min_gap, 2)
+        # Only 2 distinct cuisines for a 4-slot gap-2 menu: infeasible, relaxations unavoidable.
+        self.assertFalse(res_gap2.zero_violation_feasible)
+        self.assertGreaterEqual(len(res_gap2.relaxations), 1)
+
+        ed_gap3 = _build_edition(min_gap=3, menu_size=4)
+        res_gap3 = self._run_pipeline(cands, ed_gap3)
+        self.assertEqual(res_gap3.cuisine_slot_cap, 1)
+        self.assertEqual(res_gap3.cuisine_min_gap, 3)
+        self.assertFalse(res_gap3.zero_violation_feasible)
+
+    def test_feasibility_oracle_matches_brute_force_permutations(self) -> None:
+        """The greedy feasibility oracle agrees with exhaustive permutation search."""
+        from itertools import permutations
+
+        from cookbook_feed_rank.cuisine_gap_reranker.gap_scheduler import (
+            zero_violation_completion_feasible,
+        )
+
+        def brute(counts: dict[str, int], gap: int) -> bool:
+            items = [c for c, k in counts.items() for _ in range(k)]
+            distance = gap + 1
+            for perm in set(permutations(items)):
+                last: dict[str, int] = {}
+                ok = True
+                for idx, cuisine in enumerate(perm):
+                    if cuisine in last and idx - last[cuisine] < distance:
+                        ok = False
+                        break
+                    last[cuisine] = idx
+                if ok:
+                    return True
+            return False
+
+        cases = [
+            {"A": 1, "B": 1, "C": 2},
+            {"A": 2, "B": 2},
+            {"A": 1, "B": 3, "C": 3},
+            {"A": 2, "B": 2, "C": 2},
+            {"A": 3, "B": 1, "C": 1},
+            {"A": 1, "B": 1, "C": 1, "D": 1},
+        ]
+        for gap in (1, 2, 3):
+            for counts in cases:
+                expected = brute(counts, gap)
+                got = zero_violation_completion_feasible(
+                    cuisine_counts=counts,
+                    prefix_cuisines=(),
+                    remaining_slots=sum(counts.values()),
+                    cuisine_min_gap=gap,
+                )
+                self.assertEqual(got, expected, msg=f"counts={counts} gap={gap}")
 
     def test_hard_blocked_candidates_never_enter_ranked_menu(self) -> None:
         ed = _build_edition(min_gap=1, menu_size=3)

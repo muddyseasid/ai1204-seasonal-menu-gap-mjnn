@@ -9,8 +9,20 @@ from dataclasses import replace
 from pathlib import Path
 
 from cookbook_feed_rank import CookbookRankRuntime
+from cookbook_feed_rank.cuisine_gap_reranker.contracts import GapRelaxationEvent
 from cookbook_feed_rank.kitchen_rank_audit.contracts import PipelineAuditInputs
 from cookbook_feed_rank.kitchen_rank_audit.ledger_verifier import verify_pipeline_invariants
+
+
+def _relaxation(slot_index: int, recipe_id: str, cuisine: str) -> GapRelaxationEvent:
+    return GapRelaxationEvent(
+        slot_index=slot_index,
+        recipe_id=recipe_id,
+        cuisine=cuisine,
+        required_min_gap=2,
+        actual_distance=1,
+        reason="avoidable_gap_relaxation",
+    )
 
 
 def _sample_payload() -> dict:
@@ -126,6 +138,96 @@ class TestKitchenRankAudit(unittest.TestCase):
         self.assertFalse(rec.passed)
         self.assertEqual(rec.duplicate_recipe_leaks, 1)
         self.assertEqual(rec.non_finite_scores, 1)
+
+    def test_valid_menu_reports_zero_avoidable_and_zero_unavoidable_relaxations(self) -> None:
+        inputs = self._build_valid_inputs()
+        rec = verify_pipeline_invariants(inputs)
+        self.assertEqual(rec.documented_relaxations, 0)
+        self.assertEqual(rec.avoidable_relaxations, 0)
+        self.assertEqual(rec.unavoidable_relaxations, 0)
+        self.assertTrue(rec.zero_violation_feasible)
+        check = next(c for c in rec.checks if c.code == "gap_relaxation_reconciliation")
+        self.assertTrue(check.passed)
+
+    def test_audit_independently_flags_forged_avoidable_relaxation(self) -> None:
+        """A relaxation registered although a zero-violation menu existed is reported avoidable.
+
+        Audit re-derives feasibility from eligible cuisine counts and the active gap rule
+        rather than trusting the scheduler's reason string, so a forged ledger is caught.
+        """
+        inputs = self._build_valid_inputs()
+        menu = inputs.ranked_menu
+        self.assertEqual(len(menu.relaxations), 0)
+        # Force a same-cuisine repeat right after slot 1 and register it as a relaxation event.
+        first = menu.items[0]
+        forced_cuisine = first.cuisine
+        # Pick a slot >= 2 whose neighbors are not already this cuisine, so exactly one
+        # window violation is introduced at that rank.
+        target_idx = None
+        for idx in range(2, len(menu.items)):
+            left = menu.items[idx - 1].cuisine
+            right = menu.items[idx + 1].cuisine if idx + 1 < len(menu.items) else None
+            if left != forced_cuisine and right != forced_cuisine:
+                target_idx = idx
+                break
+        self.assertIsNotNone(target_idx)
+        idx = target_idx
+        forced = replace(menu.items[idx], cuisine=forced_cuisine, gap_relaxed=True)
+        forged_event = _relaxation(slot_index=idx + 1, recipe_id=forced.recipe_id, cuisine=forced_cuisine)
+        bad_menu = replace(
+            menu,
+            items=menu.items[:idx] + (forced,) + menu.items[idx + 1:],
+            relaxations=(forged_event,),
+        )
+        rec = verify_pipeline_invariants(replace(inputs, ranked_menu=bad_menu))
+        self.assertEqual(rec.gap_violations, 0)  # covered by the forged event
+        self.assertGreaterEqual(rec.avoidable_relaxations, 1)
+        self.assertFalse(rec.passed)
+
+    def test_unavoidable_scarcity_relaxations_are_reconciled_as_unavoidable(self) -> None:
+        """Genuine pool scarcity relaxations pass audit and are counted as unavoidable."""
+        from cookbook_feed_rank.cuisine_gap_reranker.contracts import RankedMenuResult
+
+        inputs = self._build_valid_inputs()
+        items = inputs.ranked_menu.items
+        # Build a synthetic 3-item single-cuisine menu with two documented relaxations.
+        base = items[0]
+        single = (
+            replace(base, rank=1, cuisine="川菜", gap_relaxed=False),
+            replace(items[1], rank=2, cuisine="川菜", gap_relaxed=True),
+            replace(items[2], rank=3, cuisine="川菜", gap_relaxed=True),
+        )
+        events = tuple(
+            GapRelaxationEvent(
+                slot_index=idx + 1,
+                recipe_id=single[idx].recipe_id,
+                cuisine="川菜",
+                required_min_gap=2,
+                actual_distance=1,
+                reason="candidate_pool_cuisine_scarcity",
+            )
+            for idx in (1, 2)
+        )
+        scarcity_menu = RankedMenuResult(
+            request_id=inputs.ranked_menu.request_id,
+            edition_id=inputs.ranked_menu.edition_id,
+            policy_version=inputs.ranked_menu.policy_version,
+            solar_term=inputs.ranked_menu.solar_term,
+            target_menu_size=3,
+            cuisine_min_gap=2,
+            items=single,
+            relaxations=events,
+            eligible_cuisine_counts={"川菜": 3},
+            zero_violation_feasible=False,
+            cuisine_slot_cap=1,
+        )
+        rec = verify_pipeline_invariants(replace(inputs, ranked_menu=scarcity_menu))
+        self.assertEqual(rec.gap_violations, 0)
+        self.assertEqual(rec.avoidable_relaxations, 0)
+        self.assertEqual(rec.unavoidable_relaxations, 2)
+        self.assertFalse(rec.zero_violation_feasible)
+        self.assertEqual(rec.cuisine_slot_cap, 1)
+        self.assertTrue(rec.passed)
 
 
 if __name__ == "__main__":

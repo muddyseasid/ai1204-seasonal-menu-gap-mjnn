@@ -167,6 +167,64 @@ def _distance_since_cuisine(placed_cuisines: Sequence[str], cuisine: str) -> int
     return None
 
 
+def cuisine_slot_cap(target_size: int, cuisine_min_gap: int) -> int:
+    """Derive the per-cuisine occurrence ceiling for a menu; a gap-rule change invalidates it.
+
+    A single cuisine may occupy at most one slot per ``(min_gap + 1)`` positions, so in a
+    menu of ``target_size`` slots it can appear at most ``ceil(target_size / (min_gap + 1))``
+    times. This ceiling is recomputed from the *live* edition on every schedule and is never
+    persisted, so changing ``cuisine_min_gap`` silently cannot leave a stale cap in force.
+    """
+    if target_size <= 0:
+        return 0
+    distance = max(1, int(cuisine_min_gap) + 1)
+    return (target_size + distance - 1) // distance
+
+
+def zero_violation_completion_feasible(
+    cuisine_counts: Mapping[str, int],
+    prefix_cuisines: Sequence[str],
+    remaining_slots: int,
+    cuisine_min_gap: int,
+) -> bool:
+    """Decide whether a zero-violation completion of ``remaining_slots`` slots exists.
+
+    ``cuisine_counts`` is the multiset of eligible candidates still in the pool (unused
+    candidates may simply be dropped as overflow), and ``prefix_cuisines`` is the already
+    placed menu. Same-cuisine candidates are interchangeable for the gap constraint, so only
+    cuisine counts matter.
+
+    The "always place the cuisine with the most remaining candidates (deterministic
+    lexicographic tie-break)" greedy is an exact feasibility oracle for this drop-allowed
+    selection problem: if it cannot fill the slots while respecting the window, no ordering
+    can. This lets callers distinguish relaxations that were *avoidable* (a feasible menu
+    existed) from those that were truly unavoidable (pool scarcity).
+    """
+    if remaining_slots <= 0:
+        return True
+    distance = max(1, int(cuisine_min_gap) + 1)
+    window = distance - 1
+    remaining = {str(c): int(k) for c, k in cuisine_counts.items() if int(k) > 0}
+    placed = list(prefix_cuisines)
+    for _ in range(int(remaining_slots)):
+        recent = set(placed[-window:]) if window > 0 else set()
+        available = [c for c in remaining if remaining[c] > 0 and c not in recent]
+        if not available:
+            return False
+        chosen = max(available, key=lambda c: (remaining[c], c))
+        remaining[chosen] -= 1
+        placed.append(chosen)
+    return True
+
+
+def _is_gap_eligible(cuisine: str, placed_cuisines: Sequence[str], min_gap: int) -> bool:
+    """True when placing ``cuisine`` next keeps index distance strictly greater than min_gap."""
+    if min_gap <= 0:
+        return True
+    window = placed_cuisines[-min_gap:] if min_gap > 0 else ()
+    return cuisine not in window
+
+
 def schedule_cuisine_gap_menu(
     batch: SignalBatch,
     intent_batch: CookIntentBatchResult,
@@ -175,7 +233,15 @@ def schedule_cuisine_gap_menu(
     edition: SeasonalEdition,
     quota_plan: QuotaAllocationPlan,
 ) -> RankedMenuResult:
-    """Rerank eligible recipes honoring cuisine min-gap sliding window and conserved quotas."""
+    """Rerank eligible recipes honoring cuisine min-gap sliding window and conserved quotas.
+
+    The scheduler is feasibility-aware: before committing any slot it asks whether a
+    zero-violation completion of the *remaining* slots still exists after placing a candidate.
+    It only departs from strict descending fused-score order when the highest-scored eligible
+    candidate would strand the tail (exhaust a scarce cuisine buffer). When a zero-violation
+    menu of the requested size provably exists, no relaxation event can be emitted; relaxations
+    are recorded only when the candidate pool makes zero-violation completion impossible.
+    """
     candidates, suppressed_ids, channel_stats = fuse_candidate_scores(
         batch=batch,
         intent_batch=intent_batch,
@@ -186,59 +252,83 @@ def schedule_cuisine_gap_menu(
 
     target_size = min(quota_plan.total_slots, len(candidates))
     min_gap = max(0, int(edition.cuisine_min_gap))
+    # Per-cuisine occurrence ceiling is derived from the *live* gap rule every run; a changed
+    # cuisine_min_gap therefore yields a fresh ceiling instead of a stale cached quota cap.
+    slot_cap = cuisine_slot_cap(target_size, min_gap)
     remaining_pool = list(candidates)
+    pool_counts: dict[str, int] = {}
+    for c in remaining_pool:
+        pool_counts[c.cuisine] = pool_counts.get(c.cuisine, 0) + 1
+    eligible_cuisine_counts = dict(pool_counts)
+
     placed_items: list[RankedMenuItem] = []
     placed_cuisines: list[str] = []
     served_counts: dict[str, int] = {}
     relaxations: list[GapRelaxationEvent] = []
 
-    for slot_idx in range(target_size):
-        recent_window = set(placed_cuisines[-min_gap:]) if min_gap > 0 else set()
+    feasible_from_start = zero_violation_completion_feasible(
+        cuisine_counts=pool_counts,
+        prefix_cuisines=(),
+        remaining_slots=target_size,
+        cuisine_min_gap=min_gap,
+    )
 
-        # Tier 1: non-abstained, respects min_gap, still has remaining planned cuisine quota
-        tier_1 = [
-            c
-            for c in remaining_pool
-            if not c.abstained
-            and c.cuisine not in recent_window
-            and served_counts.get(c.cuisine, 0) < quota_plan.allocations.get(c.cuisine, 0)
-        ]
-        # Tier 2: non-abstained, respects min_gap (quota already met or unconfigured cuisine)
-        tier_2 = [
-            c
-            for c in remaining_pool
-            if not c.abstained and c.cuisine not in recent_window
-        ]
-        # Tier 3: abstained backup that still respects min_gap
-        tier_3 = [
-            c
-            for c in remaining_pool
-            if c.abstained and c.cuisine not in recent_window
-        ]
-        # Tier 4: unavoidable relaxation when pool diversity cannot satisfy strict min_gap
-        tier_4 = remaining_pool
+    def _quota_matched(cuisine: str) -> bool:
+        return served_counts.get(cuisine, 0) < quota_plan.allocations.get(cuisine, 0)
+
+    def _best(pool: Sequence[_ScoredCandidate]) -> _ScoredCandidate:
+        # Preserve front-of-menu high-intent order: among admissible candidates take the
+        # highest fused score, preferring cuisines that still have planned quota remaining.
+        return min(
+            pool,
+            key=lambda c: (0 if _quota_matched(c.cuisine) else 1, -c.fused_score, c.recipe_id),
+        )
+
+    def _cuisine_keeps_feasible(cuisine: str, slots_left_after: int) -> bool:
+        # Feasibility depends only on cuisine counts and the committed prefix, so it is
+        # evaluated once per eligible cuisine per slot rather than per candidate.
+        lowered = dict(pool_counts)
+        lowered[cuisine] = lowered.get(cuisine, 0) - 1
+        return zero_violation_completion_feasible(
+            cuisine_counts=lowered,
+            prefix_cuisines=tuple(placed_cuisines) + (cuisine,),
+            remaining_slots=slots_left_after,
+            cuisine_min_gap=min_gap,
+        )
+
+    for slot_idx in range(target_size):
+        slots_left_after = target_size - slot_idx - 1
+        window = set(placed_cuisines[-min_gap:]) if min_gap > 0 else set()
+
+        eligible = [c for c in remaining_pool if c.cuisine not in window]
+        confident = [c for c in eligible if not c.abstained]
+        abstained = [c for c in eligible if c.abstained]
+
+        # Only cuisines whose placement leaves a zero-violation tail reachable are "safe";
+        # if none is safe here, zero-violation completion is already impossible.
+        safe_cuisines = {
+            cuisine
+            for cuisine in {c.cuisine for c in eligible}
+            if _cuisine_keeps_feasible(cuisine, slots_left_after)
+        }
+        confident_safe = [c for c in confident if c.cuisine in safe_cuisines]
+        abstained_safe = [c for c in abstained if c.cuisine in safe_cuisines]
 
         chosen: _ScoredCandidate
         gap_relaxed = False
-        quota_matched = False
-
-        if tier_1:
-            chosen = tier_1[0]
-            quota_matched = True
-        elif tier_2:
-            chosen = tier_2[0]
-            quota_matched = (
-                served_counts.get(chosen.cuisine, 0) < quota_plan.allocations.get(chosen.cuisine, 0)
-            )
-        elif tier_3:
-            chosen = tier_3[0]
-            quota_matched = (
-                served_counts.get(chosen.cuisine, 0) < quota_plan.allocations.get(chosen.cuisine, 0)
-            )
+        if confident_safe:
+            chosen = _best(confident_safe)
+        elif abstained_safe:
+            chosen = _best(abstained_safe)
+        elif confident:
+            # No zero-violation tail exists; still keep the gap rather than force a repeat.
+            chosen = _best(confident)
+        elif abstained:
+            chosen = _best(abstained)
         else:
-            # Among pool that violates gap, prefer the cuisine furthest back in recent window
+            # Every remaining cuisine sits inside the window: a gap relaxation is forced here.
             chosen = max(
-                tier_4,
+                remaining_pool,
                 key=lambda c: (
                     0 if not c.abstained else -1,
                     _distance_since_cuisine(placed_cuisines, c.cuisine) or 999,
@@ -254,14 +344,19 @@ def schedule_cuisine_gap_menu(
                     cuisine=chosen.cuisine,
                     required_min_gap=min_gap,
                     actual_distance=actual_dist,
-                    reason="candidate_pool_cuisine_scarcity",
+                    # A relaxation emitted while a zero-violation menu existed would be avoidable.
+                    # This branch is only reached after feasibility has been ruled out slot-wise.
+                    reason=(
+                        "avoidable_gap_relaxation"
+                        if feasible_from_start
+                        else "candidate_pool_cuisine_scarcity"
+                    ),
                 )
             )
-            quota_matched = (
-                served_counts.get(chosen.cuisine, 0) < quota_plan.allocations.get(chosen.cuisine, 0)
-            )
 
+        chosen_quota_matched = _quota_matched(chosen.cuisine)
         remaining_pool.remove(chosen)
+        pool_counts[chosen.cuisine] -= 1
         placed_cuisines.append(chosen.cuisine)
         served_counts[chosen.cuisine] = served_counts.get(chosen.cuisine, 0) + 1
 
@@ -280,7 +375,7 @@ def schedule_cuisine_gap_menu(
                 fatigue_multiplier=chosen.fatigue_multiplier,
                 fused_score=chosen.fused_score,
                 abstained_backup=chosen.abstained,
-                quota_matched=quota_matched,
+                quota_matched=chosen_quota_matched,
                 gap_relaxed=gap_relaxed,
                 fatigue_rule=chosen.fatigue_rule,
             )
@@ -301,4 +396,7 @@ def schedule_cuisine_gap_menu(
         planned_quotas=dict(quota_plan.allocations),
         served_cuisine_counts=served_counts,
         relaxations=tuple(relaxations),
+        eligible_cuisine_counts=eligible_cuisine_counts,
+        zero_violation_feasible=feasible_from_start,
+        cuisine_slot_cap=slot_cap,
     )

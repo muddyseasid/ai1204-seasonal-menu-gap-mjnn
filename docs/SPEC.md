@@ -59,9 +59,10 @@ M2 cook_intent_model│   │
 1. `edition_propagation`: M6 活跃策略版本、配额计划、M3 鲜度评估、M5 频控裁决与 M4 终排菜单的 `(edition_id, policy_version)` 完全一致。
 2. `quota_conservation`: M6 最大余额法分配的各菜系整数槽位之和严格等于目标槽位数（`conservation_delta == 0`）。
 3. `cuisine_min_gap`: 终排菜单不存在未经 `GapRelaxationEvent` 登记的菜系最小间隔违规。
-4. `hard_block_isolation`: 任何触发 `ALLERGEN_HARD_BLOCK` 或 `EXPIRED_INGREDIENT_BLOCK` 的食谱严禁出现在终排菜单中。
-5. `recipe_deduplication`: 终排菜单内 `recipe_id` 唯一无重复。
-6. `numeric_finiteness`: 终排菜单所有分值与乘子均为有限实数，无 `NaN` / `Infinity`。
+4. `gap_relaxation_reconciliation`: 审计由 M4 可行性判据独立复核——当候选池存在零违约排列时，任何已登记的间距放宽均计为**可避免**（`avoidable_relaxations`）并使核验失败；仅当候选池本身无法完成零违约排列时，放宽才计为**真不可避免**（`unavoidable_relaxations`）。逐菜系出现上限 `cuisine_slot_cap = ceil(target_size / (cuisine_min_gap + 1))` 每单按当前生效间隔规则重算，间隔规则变更即令旧上限失效。
+5. `hard_block_isolation`: 任何触发 `ALLERGEN_HARD_BLOCK` 或 `EXPIRED_INGREDIENT_BLOCK` 的食谱严禁出现在终排菜单中。
+6. `recipe_deduplication`: 终排菜单内 `recipe_id` 唯一无重复。
+7. `numeric_finiteness`: 终排菜单所有分值与乘子均为有限实数，无 `NaN` / `Infinity`。
 
 ## 3. CLI 与 HTTP 接口清单
 
